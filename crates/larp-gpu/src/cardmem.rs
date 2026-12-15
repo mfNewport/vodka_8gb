@@ -119,11 +119,16 @@ pub(crate) struct Figures {
 }
 
 impl Figures {
-    /// What the layer aims to stay under: the budget less a thirty-second
-    /// of it, at least [`MARGIN_LEAST`].
+    /// What the layer aims to stay under. Tight-budget cards keep a 384 MiB
+    /// margin below the 7 GiB ceiling.
     /// (LarpCity PR #5691.)
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST))
+        let margin = if self.budget <= TIGHT_CARD_LIMIT {
+            MARGIN_TIGHT
+        } else {
+            (self.budget / 32).max(MARGIN_LEAST)
+        };
+        self.budget.saturating_sub(margin)
     }
 
     /// Respect a lower launch budget. A zero DXGI budget gives no usable limit.
@@ -149,9 +154,18 @@ impl Figures {
     /// textures of the next frames take with no heap made. A sixteenth of
     /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        if self.budget <= TIGHT_CARD_LIMIT {
+            RESERVE_TIGHT
+        } else {
+            (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        }
     }
 }
+
+pub(crate) const TIGHT_CARD_LIMIT: u64 = 8 << 30;
+const VRAM_CEILING: u64 = 7 << 30;
+const MARGIN_TIGHT: u64 = 384 << 20;
+const RESERVE_TIGHT: u64 = 128 << 20;
 
 /// The least margin between the budget and the target. (A sixteenth of the
 /// budget, at least 256 MB, held a 6 GB card at 4.7-4.8 GB of a budget of
@@ -206,10 +220,15 @@ fn refresh_look(l: &mut Look) {
 pub(crate) fn fresh_figures() -> Option<Figures> {
     let asked = ASKED.load(Relaxed);
     crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
+        budget: effective_budget(system, asked),
         system,
         used,
     })
+}
+
+fn effective_budget(system: u64, asked: u64) -> u64 {
+    let budget = if asked == 0 { system } else { system.min(asked) };
+    if budget <= TIGHT_CARD_LIMIT { budget.min(VRAM_CEILING) } else { budget }
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -654,7 +673,14 @@ const UPSCALER_ROOM: u64 = 512 << 20;
 /// past the budget the system pages and the device is removed.
 fn placement_cap(budget: u64, upscaler: bool) -> u64 {
     let cap = budget / 10 * 8;
-    if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
+    if budget <= TIGHT_CARD_LIMIT {
+        let reserve = if upscaler { UPSCALER_ROOM + (256 << 20) } else { UPSCALER_ROOM };
+        cap.saturating_sub(reserve)
+    } else if upscaler && budget < SHARE_UNDER {
+        cap.saturating_sub(UPSCALER_ROOM)
+    } else {
+        cap
+    }
 }
 
 /// Whether Ray Reconstruction or frame generation is on, so takes card
@@ -854,15 +880,16 @@ mod tests {
     fn an_eight_gb_card_keeps_room_for_the_upscaler_and_frame_generation() {
         let plain = placement_cap(EIGHT_GB_BUDGET, false);
         let upscaled = placement_cap(EIGHT_GB_BUDGET, true);
-        assert_eq!(plain, EIGHT_GB_BUDGET / 10 * 8, "with neither on, as before");
-        assert_eq!(plain - upscaled, UPSCALER_ROOM);
+        assert_eq!(plain, EIGHT_GB_BUDGET / 10 * 8 - UPSCALER_ROOM);
+        assert_eq!(upscaled, plain - (256 << 20));
+        assert_eq!(plain - upscaled, 256 << 20);
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 4 * GIB };
         assert_eq!(placement_room_since(f, 0, true), upscaled - 4 * GIB);
         assert_eq!(placement_room_since(f, 0, false), plain - 4 * GIB);
         // A placement that fits under four fifths but eats the upscaler's room is refused.
         let f = Figures { used: upscaled, ..f };
         assert_eq!(placement_room_since(f, 0, true), 0);
-        assert!(placement_room_since(f, 0, false) >= UPSCALER_ROOM);
+        assert!(placement_room_since(f, 0, false) >= 256 << 20);
     }
 
     #[test]
@@ -875,9 +902,20 @@ mod tests {
 
     #[test]
     fn the_target_is_unchanged_by_the_upscaler_room() {
-        // (LarpCity PR #5691: the margin is a thirty-second now.)
+        // The 8 GB profile keeps a 384 MiB margin below its 7 GiB ceiling.
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
-        assert_eq!(f.target(), EIGHT_GB_BUDGET - EIGHT_GB_BUDGET / 32);
+        assert_eq!(f.target(), EIGHT_GB_BUDGET - MARGIN_TIGHT);
+        assert_eq!(f.reserve(), RESERVE_TIGHT);
+        let capped = Figures { budget: VRAM_CEILING, system: EIGHT_GB_BUDGET, used: 0 };
+        assert_eq!(capped.target(), VRAM_CEILING - MARGIN_TIGHT);
+    }
+
+    #[test]
+    fn tight_card_budget_is_capped_at_seven_gib() {
+        assert_eq!(effective_budget(7168 << 20, 0), VRAM_CEILING);
+        assert_eq!(effective_budget(8 * GIB, 0), VRAM_CEILING);
+        assert_eq!(effective_budget(8 * GIB, 6144 << 20), 6144 << 20);
+        assert_eq!(effective_budget(12 * GIB, 0), 12 * GIB);
     }
 
     #[test]
@@ -887,13 +925,13 @@ mod tests {
         let plain = compaction_threshold_for(f, false);
         assert_eq!(plain, placement_cap(f.budget, false));
         assert!(plain < f.target() - (256 << 20));
-        assert_eq!(compaction_threshold_for(f, true), plain - UPSCALER_ROOM);
+        assert_eq!(compaction_threshold_for(f, true), plain - (256 << 20));
         for budget in [SHARE_UNDER, 16 * GIB] {
             assert_eq!(compaction_threshold_for(card(budget), true), placement_cap(budget, false));
         }
         // On a small budget the existing target margin can be tighter.
         let tiny = card(2 * GIB);
-        assert_eq!(compaction_threshold_for(tiny, false), tiny.target() - (256 << 20));
+        assert_eq!(compaction_threshold_for(tiny, false), placement_cap(tiny.budget, false));
         assert_eq!(compaction_threshold_for(card(256 << 20), false), 0);
     }
 
@@ -998,10 +1036,10 @@ mod tests {
     #[test]
     fn a_small_cards_target_leaves_a_thirty_second_of_its_budget() {
         let f = |budget: u64| Figures { budget, system: budget, used: 0 };
-        // A 6 GB laptop's budget: 5226 MB, the target 163 MB under it.
-        assert_eq!(f(5226 << 20).target() >> 20, 5226 - 5226 / 32 - 1);
-        // A small budget keeps the least margin.
-        assert_eq!(f(4096 << 20).target(), (4096 - 160) << 20);
+        // An 8 GB-profile budget keeps a 384 MiB safety margin.
+        assert_eq!(f(5226 << 20).target() >> 20, 5226 - 384);
+        // A small tight-budget card keeps the same safety margin.
+        assert_eq!(f(4096 << 20).target(), (4096 - 384) << 20);
         // A large one a thirty-second.
         assert_eq!(f(16 << 30).target(), (16 << 30) - (512 << 20));
     }
